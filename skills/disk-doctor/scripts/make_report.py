@@ -7,6 +7,17 @@ r"""把扫描结果渲染成单文件 HTML 磁盘地图（纯代码，零外部�
     python make_report.py scan.json --open          # 生成并自动打开浏览器
     python make_report.py scan.json -o D:\out.html
 """
+
+# --- 控制台编码兜底（管道/重定向时 Windows 默认 GBK：中文会乱码、符号会崩）---
+import sys as _sys
+for _stream in (_sys.stdout, _sys.stderr):
+    try:
+        if _stream is not None and not _stream.isatty():
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        elif _stream is not None:
+            _stream.reconfigure(errors="replace")
+    except Exception:
+        pass
 import argparse
 import json
 import os

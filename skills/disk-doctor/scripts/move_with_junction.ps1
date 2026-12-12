@@ -1,4 +1,4 @@
-# move_with_junction.ps1
+﻿# move_with_junction.ps1
 # Move a folder to another drive, then create a directory junction at the original path.
 # FAIL-CLOSED: without -Force it only does a dry run. Nothing is moved unless -Force is passed.
 # Usage:
@@ -54,6 +54,11 @@ foreach ($r in $riskyRoots) {
 }
 if ($fullSrc -match '^[A-Za-z]:$') { $risky = $true; $riskyHit = 'drive root' }
 if ($fullSrc -match 'OneDrive') { $risky = $true; $riskyHit = 'OneDrive path' }
+# 2026-11-24 审计补：家目录本身和 C:\Users 也必须挡。
+# 原名单只挡了 Documents/Desktop 这些子目录，但 `C:\Users\me` 本身不在名单里 ——
+# 把家目录搬走再 junction 回来，任何程序（含资源管理器）都会绕圈。
+if ($fullSrc -ieq $env:USERPROFILE.TrimEnd('\')) { $risky = $true; $riskyHit = 'USERPROFILE root' }
+if ($fullSrc -match '^[A-Za-z]:\\Users$') { $risky = $true; $riskyHit = 'the Users folder itself' }
 if ($risky -and -not $AllowRisky) {
   Log ("ABORT: refusing risky path ($riskyHit). Pass -AllowRisky only if you are absolutely sure.")
   exit 7
@@ -86,6 +91,9 @@ $files = Get-ChildItem -LiteralPath $Source -Recurse -File -Force -ErrorAction S
 $srcSize = ($files | Measure-Object -Property Length -Sum).Sum
 $srcCount = ($files | Measure-Object).Count
 if ($null -eq $srcSize) { $srcSize = 0 }
+# 空目录搬家没有意义，而且多半是路径写错 —— 宁可不做。
+# 注意：这句必须放在 $srcSize 算出来之后，不然变量是空的，会把所有搬家都拦掉。
+if ($srcSize -eq 0 -and $srcCount -eq 0) { Log "ABORT: source is empty. Nothing worth moving."; exit 2 }
 Log ("Source: {0:N1} MB, {1} files" -f ($srcSize/1MB), $srcCount)
 
 if ($tDrive.Free -lt ($srcSize * 1.1)) { Log "ABORT: not enough free space on target."; exit 2 }

@@ -12,6 +12,17 @@ r"""把扫描结果变成「可勾选的清理清单」。
 
 每条都带一句「最坏情况」，用大白话，让人敢勾。
 """
+
+# --- 控制台编码兜底（管道/重定向时 Windows 默认 GBK：中文会乱码、符号会崩）---
+import sys as _sys
+for _stream in (_sys.stdout, _sys.stderr):
+    try:
+        if _stream is not None and not _stream.isatty():
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        elif _stream is not None:
+            _stream.reconfigure(errors="replace")
+    except Exception:
+        pass
 import argparse
 import json
 import os
@@ -21,6 +32,8 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 TEMPLATE = os.path.join(os.path.dirname(HERE), "templates", "cleanup.html")
 MIN_BYTES = 100 * 1024 * 1024          # 小于 100MB 的不进清单，避免噪音
+SMALL_MIN_BYTES = 8 * 1024 * 1024        # 聚合小文件时的单文件下限（再碎就没意义了）
+SMALL_MIN_COUNT = 3                      # 至少 3 个同类小文件才值得出一条
 
 # ── 最坏情况文案：说人话，给退路，别用「无风险」 ──────────────
 WORST = {
@@ -350,6 +363,68 @@ def collect(node, out, depth=0, locked=""):
             collect(child, out, depth + 1, locked=locked)
 
 
+def collect_small(items, node, parent_path="", depth=0):
+    """把体积不够阈值、但判定明确可删的小文件按父目录聚合成一条。
+
+    为什么：早期清单直接丢掉 <100 MB 的项，用户清完 19 GB 之后发现
+    还有几万个 50–99 MB 的日志和缓存没上过榜，会觉得「没清干净」。
+    逐条列会爆炸，所以按父目录合成一条，指令里再展开成具体文件。
+
+    安全边界：
+      · 只聚合 classify() 判 safe 的**文件**（有 children 的是目录，跳过）
+      · 父目录本身已经在 items 里 → 跳过，避免重复
+      · 至少 SMALL_MIN_COUNT 个，合计 >= MIN_BYTES 才出条
+      · agg_paths 是真正要删的路径，页面复制指令时逐条写出
+    """
+    if depth > 8:
+        return
+    buckets = {}
+    for child in node.get("children", []):
+        p = child.get("path", "")
+        name = child.get("name", "")
+        size = child.get("size", 0)
+        if child.get("children"):
+            collect_small(items, child, p, depth + 1)
+            continue
+        if size < SMALL_MIN_BYTES or size >= MIN_BYTES:
+            continue
+        hit = classify(name, p)
+        if not hit or hit[0] != "safe":
+            continue
+        key = parent_path or node.get("path", "")
+        buckets.setdefault(key, []).append(child)
+
+    existing = {it["path"] for it in items}
+    for pp, kids in buckets.items():
+        if len(kids) < SMALL_MIN_COUNT or pp in existing:
+            continue
+        total = sum(k.get("size", 0) for k in kids)
+        if total < MIN_BYTES:
+            continue
+        # 父目录自己若被判 safe，说明整目录本来就该上清单；不重复列
+        ph = classify(os.path.basename(pp), pp)
+        if ph and ph[0] == "safe":
+            continue
+        items.append({
+            "path": pp,
+            "name": os.path.basename(pp) + " 里的 %d 个小缓存" % len(kids),
+            "size": total,
+            "files": len(kids),
+            "verdict": "safe",
+            "kind": "cache",
+            "kindLabel": "小文件聚合",
+            "worst": ("这是同一类小缓存，%d 个文件合计 %s。每个都不到阈值，"
+                      "单独列出来没人看得下去，所以合成一条。"
+                      "勾中只删指令里列出的那些文件，**不会删掉整个目录**。"
+                      "删了程序会自己重建。" % (len(kids), "%.0f MB" % (total / 1024 ** 2))),
+            "hint": "",
+            "lockedParent": "",
+            "needsAdmin": needs_admin(pp),
+            "aggregated": True,
+            "agg_paths": [k["path"] for k in kids],
+        })
+
+
 def verify_migold(items):
     """`.migold` 只有在「对应的在用版本确实存在」时才算旧副本。
 
@@ -398,6 +473,8 @@ def build(scan_json, out="", min_mb=100.0):
 
     items = []
     collect(scan["tree"], items)
+    # 小文件聚合：先按原阈值收大项，再用剩下的小文件按父目录合成
+    collect_small(items, scan["tree"])
 
     # 同一路径只留一条；按大小降序
     seen, uniq = set(), []
@@ -415,6 +492,7 @@ def build(scan_json, out="", min_mb=100.0):
         "total_size": scan.get("total_size", 0),
         "dedup_bytes": scan.get("dedup_bytes", 0),
         "min_mb": round(MIN_BYTES / 1024 / 1024, 1),
+        "small_min_mb": round(SMALL_MIN_BYTES / 1024 / 1024, 1),
         "items": uniq,
     }
 

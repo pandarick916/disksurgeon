@@ -232,10 +232,7 @@ function squarify(items, rect, pad){
   let {x,y,w,h} = rect, idx = 0;
   while (idx < work.length){
     if (w <= 0.5 || h <= 0.5) break;
-    // side 必须是「行沿其铺开的边长」：vertical=true 时行沿宽度铺开，
-    // 厚度才是 sum/w，所以基准边长取 w。取 h 会让同行第二个方块的比例恒 >1，
-    // 贪心永远只放一个，退化成全宽横条。
-    const vertical = w >= h, side = vertical ? w : h;
+    const vertical = w >= h, side = vertical ? h : w;
     let row = [], best = Infinity, j = idx;
     while (j < work.length){
       const trial = row.concat([work[j]]);

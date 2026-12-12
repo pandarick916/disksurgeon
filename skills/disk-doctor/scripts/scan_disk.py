@@ -21,15 +21,97 @@ r"""硬盘扫描器（Windows / macOS）：只读遍历，输出树形 JSON 供�
     python scan_disk.py --path ~/ --min-size 20 --depth 6
     python scan_disk.py --path / --fast          # 跳过硬链接去重，更快
 """
+
+# --- 控制台编码兜底（管道/重定向时 Windows 默认 GBK：中文会乱码、符号会崩）---
+import sys as _sys
+for _stream in (_sys.stdout, _sys.stderr):
+    try:
+        if _stream is not None and not _stream.isatty():
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        elif _stream is not None:
+            _stream.reconfigure(errors="replace")
+    except Exception:
+        pass
 import argparse
 import json
 import os
 import shutil
+import stat
 import sys
 import time
 
 IS_WIN = (os.name == "nt")
 DEFAULT_ROOT = "C:\\" if IS_WIN else "/"
+
+# ── 长路径（>260 字符）──────────────────────────────────────────────
+# Win32 默认 MAX_PATH=260。超过以后，不带 \\?\ 前缀的 os.scandir 直接抛
+# FileNotFoundError(winerror=3)，整棵子树被算成“跳过”，体积不进总数。
+# 2026-12-01 合成样本实测（fixtures\longpath-sandbox，深目录 367 字符）：
+#   旧版输出「✓ 完成：1.0MB ／ 2 个文件 ／ 跳过 1 处（无权限）」
+#   磁盘上其实 4.0MB —— 少算 3MB，还把“路径太长”谎报成“无权限”，
+#   用户会去查一个不存在的权限问题，或者据此判断“C 盘没东西可删”。
+# 处理：① 系统调用前加 \\?\ 前缀（显示路径不变，不把前缀泄漏给用户）；
+#       ② 前缀也进不去时，单独记 too_long，不再混进“无权限”。
+MAX_PATH_LIMIT = 259          # 260 上限含结尾 \0；>=259 就先上前缀
+EXT_PREFIX = "\\\\?\\"
+EXT_UNC = "\\\\?\\UNC\\"
+
+
+def to_fs_path(p):
+    """系统调用用的物理路径：Windows 上超长时加 \\?\ 前缀；显示路径不动。"""
+    if not IS_WIN or not isinstance(p, str):
+        return p
+    if p.startswith(EXT_PREFIX) or len(p) < MAX_PATH_LIMIT:
+        return p
+    ap = os.path.abspath(p)        # 前缀要求绝对路径且不能带 . / ..
+    if ap.startswith("\\\\"):
+        return EXT_UNC + ap[2:]    # UNC：\\server\share → \\?\UNC\server\share
+    return EXT_PREFIX + ap
+
+
+def is_long_path(p, exc=None):
+    """这次失败是“路径太长”还是“没权限”？两者文案和处理都不一样。"""
+    if not IS_WIN:
+        return False
+    if getattr(exc, "winerror", None) == 206:   # ERROR_FILENAME_EXCED_RANGE
+        return True
+    return isinstance(p, str) and len(p) >= MAX_PATH_LIMIT
+
+
+def is_link_like(entry, path=None):
+    r"""是不是 junction / symlink —— 必须这么判，别用 is_dir(follow_symlinks=False)。
+
+    2026-11-23 实测（NTFS 上真建了一个 junction 验的）：
+      · os.stat(junction)               → st_file_attributes = 16，reparse 位 = False，
+                                            st_reparse_tag = 0。因为 stat 已经跟到目标了。
+      · scandir().stat(follow_symlinks=False) → reparse 位 = True，
+                                            st_reparse_tag = 2684354563 (MOUNT_POINT)。
+      · entry.is_dir(follow_symlinks=False)   → **对 junction 返回 True**。
+      · os.walk 默认 followlinks=False         → **照样跟进 junction**（实测数进了目标的数据）。
+
+    所以旧写法 `if e.is_dir(follow_symlinks=False)` 是错的：它认得 symlink，
+    认不得 junction。C 盘上凡是搬过家的目录（`.workbuddy`、`.cache`…）都会被
+    走进去，把别的盘的数据算回 C 盘 —— 用户搬完 20 GB 重扫一看"没变小"，
+    整个工具当场失效。
+    """
+    try:
+        if entry.is_symlink():
+            return True
+    except OSError:
+        return False
+    if not IS_WIN:
+        return False
+    p = entry.path if path is None else path
+    try:
+        if len(p) >= MAX_PATH_LIMIT:
+            # 超长路径：scandir 缓存下来的属性不保证带 reparse 位，退回 lstat
+            st = os.lstat(to_fs_path(p))
+        else:
+            st = entry.stat(follow_symlinks=False)
+    except OSError:
+        return False
+    attr = getattr(st, "st_file_attributes", 0)
+    return bool(attr & stat.FILE_ATTRIBUTE_REPARSE_POINT)
 
 SKIP_NAMES = {
     # Windows
@@ -60,6 +142,11 @@ class Scanner:
         self.files = 0
         self.dirs = 0
         self.skipped = 0
+        self.links = 0                              # 跳过的 junction / symlink 数
+        self.link_paths = []                        # 供报告里点名，最多记 20 条
+        self.too_long = 0                           # 长路径：加前缀也进不去
+        self.too_long_paths = []                    # 同上，最多记 20 条
+        self.long_ok = 0                            # 长路径：成功进去了（证明没漏算）
         self.errors = []
         # (st_dev, st_ino) -> 首次出现的路径
         self.inodes = {}
@@ -75,10 +162,22 @@ class Scanner:
                 return True
         return False
 
-    def stat_file(self, entry):
+    def note_error(self, path, exc):
+        """记账。路径太长 ≠ 没权限，混在一起就是在给用户放假线索。"""
+        if is_long_path(path, exc):
+            self.too_long += 1
+            if len(self.too_long_paths) < 20:
+                self.too_long_paths.append(path)
+            return
+        self.skipped += 1
+        if len(self.errors) < 20:
+            self.errors.append("%s: %s" % (path, exc.__class__.__name__))
+
+    def stat_file(self, entry, path=None):
         """拿准确的 nlink/ino。Windows 上 DirEntry.stat() 这两个字段是 0。"""
         if self.dedup:
-            return os.stat(entry.path, follow_symlinks=False)
+            return os.stat(to_fs_path(entry.path if path is None else path),
+                           follow_symlinks=False)
         return entry.stat(follow_symlinks=False)
 
     def account(self, st, path):
@@ -98,22 +197,31 @@ class Scanner:
         node = {"name": os.path.basename(path.rstrip("\\/")) or path,
                 "path": path, "size": 0, "files": 0, "children": []}
         try:
-            entries = list(os.scandir(path))
+            entries = list(os.scandir(to_fs_path(path)))
         except (PermissionError, OSError) as e:
-            self.skipped += 1
-            if len(self.errors) < 20:
-                self.errors.append("%s: %s" % (path, e.__class__.__name__))
+            self.note_error(path, e)
             return node
+        if len(path) >= MAX_PATH_LIMIT:
+            self.long_ok += 1
 
         kids = []
         for e in entries:
+            # 显示/记录一律用逻辑路径（不带 \\?\），系统调用时再加前缀
+            cp = os.path.join(path, e.name)
             try:
+                # 链接必须最先拦。放在 is_dir 之后就已经晚了 ——
+                # junction 在 is_dir(follow_symlinks=False) 眼里是个普通目录。
+                if is_link_like(e, cp):
+                    self.links += 1
+                    if len(self.link_paths) < 20:
+                        self.link_paths.append(cp)
+                    continue
                 if e.is_dir(follow_symlinks=False):
                     self.dirs += 1
-                    if self.skip_dir(e.path, e.name):
+                    if self.skip_dir(cp, e.name):
                         continue
                     if depth < self.max_depth:
-                        sub = self.scan(e.path, depth + 1)
+                        sub = self.scan(cp, depth + 1)
                         node["size"] += sub["size"]
                         node["files"] += sub["files"]
                         if sub["size"] >= self.min_bytes:
@@ -121,23 +229,23 @@ class Scanner:
                         elif sub["size"] > 0:
                             node["_small"] = node.get("_small", 0) + sub["size"]
                     else:
-                        sz = self.dir_size_deep(e.path)   # 超深度：只统计不展开
+                        sz = self.dir_size_deep(cp)   # 超深度：只统计不展开
                         node["size"] += sz
                         node["_small"] = node.get("_small", 0) + sz
                 elif e.is_file(follow_symlinks=False):
                     self.files += 1
-                    st = self.stat_file(e)
-                    sz = self.account(st, e.path)
+                    st = self.stat_file(e, cp)
+                    sz = self.account(st, cp)
                     node["size"] += sz
                     node["files"] += 1
                     if sz >= self.min_bytes:
-                        kids.append({"name": e.name, "path": e.path,
+                        kids.append({"name": e.name, "path": cp,
                                      "size": sz, "files": 1, "children": [],
                                      "file": True})
                     elif sz > 0:
                         node["_small"] = node.get("_small", 0) + sz
-            except (PermissionError, OSError):
-                self.skipped += 1
+            except (PermissionError, OSError) as ex:
+                self.note_error(cp, ex)
                 continue
 
         kids.sort(key=lambda x: -x["size"])
@@ -151,17 +259,33 @@ class Scanner:
         while stack:
             cur = stack.pop()
             try:
-                for e in os.scandir(cur):
-                    try:
-                        if e.is_dir(follow_symlinks=False):
-                            if not self.skip_dir(e.path, e.name):
-                                stack.append(e.path)
-                        elif e.is_file(follow_symlinks=False):
-                            self.files += 1
-                            total += self.account(self.stat_file(e), e.path)
-                    except OSError:
-                        continue
-            except OSError:
+                it = os.scandir(to_fs_path(cur))
+            except (PermissionError, OSError) as e:
+                self.note_error(cur, e)       # 以前这里直接 continue：静默漏算
+                continue
+            if len(cur) >= MAX_PATH_LIMIT:
+                self.long_ok += 1
+            try:
+                with it:
+                    for e in it:
+                        cp = os.path.join(cur, e.name)
+                        try:
+                            if is_link_like(e, cp):
+                                self.links += 1
+                                if len(self.link_paths) < 20:
+                                    self.link_paths.append(cp)
+                                continue
+                            if e.is_dir(follow_symlinks=False):
+                                if not self.skip_dir(cp, e.name):
+                                    stack.append(cp)
+                            elif e.is_file(follow_symlinks=False):
+                                self.files += 1
+                                total += self.account(self.stat_file(e, cp), cp)
+                        except (PermissionError, OSError) as ex:
+                            self.note_error(cp, ex)
+                            continue
+            except (PermissionError, OSError) as e:
+                self.note_error(cur, e)
                 continue
         return total
 
@@ -178,7 +302,7 @@ def main():
     args = ap.parse_args()
 
     root = os.path.normpath(os.path.expanduser(args.path))
-    if not os.path.isdir(root):
+    if not os.path.isdir(to_fs_path(root)):
         print("✗ 路径不存在: %s" % root)
         sys.exit(2)
 
@@ -195,11 +319,15 @@ def main():
 
     # 拿系统口径对一次账：数字对不上时，要由工具自己说出来，
     # 不能等用户发现「你这数比 Windows 报的多」才解释。
+    # 只在扫「盘根」时对账 —— 扫子目录却拿整卷已用量去比，差额毫无意义，
+    # 还会把锅甩给几个几百 MB 的链接（2026-11-23 实测踩到）。
     disk = None
+    is_volume_root = os.path.splitdrive(root)[1].strip("\\/") == ""
     try:
-        tu = shutil.disk_usage(root if os.path.abspath(root) else ".")
-        disk = {"total": tu.total, "used": tu.used, "free": tu.free,
-                "delta": tree["size"] - tu.used}
+        if is_volume_root:
+            tu = shutil.disk_usage(root)
+            disk = {"total": tu.total, "used": tu.used, "free": tu.free,
+                    "delta": tree["size"] - tu.used}
     except Exception:
         pass
 
@@ -212,6 +340,11 @@ def main():
         "total_files": sc.files,
         "total_dirs": sc.dirs,
         "skipped": sc.skipped,
+        "links_skipped": sc.links,
+        "link_paths": sc.link_paths,
+        "too_long": sc.too_long,
+        "too_long_paths": sc.too_long_paths,
+        "long_paths_ok": sc.long_ok,
         "dedup_bytes": sc.dedup_bytes,
         "dedup_files": sc.dedup_files,
         "min_size_mb": args.min_size,
@@ -219,25 +352,46 @@ def main():
         "errors": sc.errors,
         "tree": tree,
     }
-    with open(args.out, "w", encoding="utf-8") as f:
+    with open(to_fs_path(args.out), "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
 
     if not args.quiet:
         print("✓ 完成：%s ／ %d 个文件 ／ %.1f 秒 ／ 跳过 %d 处（无权限）"
               % (human(tree["size"]), sc.files, elapsed, sc.skipped))
+        if sc.long_ok:
+            print("  已进入 %d 处超长路径（超过 %d 字符），没有漏算"
+                  % (sc.long_ok, MAX_PATH_LIMIT))
+        if sc.too_long:
+            print("  ⚠ %d 处路径太长（超过 %d 字符）没扫进去，这部分体积没算进总数"
+                  % (sc.too_long, MAX_PATH_LIMIT))
+            for p in sc.too_long_paths[:3]:
+                print("     · %s" % p)
         if sc.dedup_bytes:
             print("  硬链接去重：少算 %s（%d 个重复引用，数据其实只存了一份）"
                   % (human(sc.dedup_bytes), sc.dedup_files))
+        if sc.links:
+            print("  跳过 %d 处目录联接/符号链接（不跟进去，否则会把别的盘的数据算回这里）"
+                  % sc.links)
+            for p in sc.link_paths[:3]:
+                print("     · %s" % p)
         if disk and abs(disk["delta"]) > 512 << 20:
             print("  ⚠ 对账：系统已用 %s，本次统计 %s，差 %s"
                   % (human(disk["used"]), human(tree["size"]), human(abs(disk["delta"]))))
+            why = []
+            if sc.links:
+                why.append("%d 处目录联接指向别的盘（那部分数据不算这里）" % sc.links)
+            if sc.skipped:
+                why.append("%d 处目录没权限没进去" % sc.skipped)
+            if sc.too_long:
+                why.append("%d 处路径太长没进去" % sc.too_long)
             if disk["delta"] > 0:
-                print("     偏多通常是：压缩/稀疏文件按逻辑大小算、OneDrive 占位符没真占盘、"
-                      "硬链接还有没认出来的；偏少通常是上面那 %d 处没权限的目录。"
-                      % sc.skipped)
-            else:
-                print("     偏少通常是：%d 处目录没权限没进去、或部分文件被系统占用读不到。"
-                      % sc.skipped)
+                why.append("压缩/稀疏文件按声明大小算、OneDrive 占位符没真占盘")
+            if why:
+                print("     差额来自：" + "；".join(why))
+            if sc.link_paths:
+                alt = [p for p in sc.link_paths if os.path.realpath(p)[:1].lower() != root[:1].lower()]
+                if alt:
+                    print("     指向别的盘的例子：%s" % alt[0])
         print("  → %s" % os.path.abspath(args.out))
     return 0
 

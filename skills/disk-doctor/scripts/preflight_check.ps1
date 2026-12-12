@@ -1,12 +1,19 @@
-# preflight_check.ps1
+﻿# preflight_check.ps1
 # Read-only pre-flight check before moving a folder + creating a junction.
 # Does NOT move or delete anything. Prints GO / NO-GO.
+#
 # Usage:
 #   powershell -ExecutionPolicy Bypass -File preflight_check.ps1 -Source "C:\Users\me\.codex" -Target "D:\AgentData\.codex"
+#
+# 2026-11-23 加了文件系统检查。
+#   起因：本机 D 盘是 exFAT，而旧版脚本一句都没提 —— 搬过去会丢 ACL、
+#   硬链接会被展开成多份（体积可能翻倍）、FAT32 还会在单文件 >4 GB 时直接失败。
+#   junction 只能建在 NTFS 卷上，所以源盘不是 NTFS 一律 NO-GO。
 
 param(
   [Parameter(Mandatory=$true)][string]$Source,
-  [Parameter(Mandatory=$true)][string]$Target
+  [Parameter(Mandatory=$true)][string]$Target,
+  [switch]$AllowNonNTFS          # 明确知道后果时才能加
 )
 
 $ErrorActionPreference = 'SilentlyContinue'
@@ -15,6 +22,15 @@ $script:ok = $true
 function Fail($m) { Write-Host "[FAIL] $m" -ForegroundColor Red;    $script:ok = $false }
 function Warn($m) { Write-Host "[WARN] $m" -ForegroundColor Yellow }
 function Pass($m) { Write-Host "[ OK ] $m" -ForegroundColor Green }
+
+function Get-FsType([string]$Qualifier) {
+  # $Qualifier 形如 "D:"；返回 NTFS / exFAT / FAT32 / ReFS / $null
+  $letter = $Qualifier.TrimEnd(':')
+  $q = "DeviceID='{0}:'" -f $letter
+  $d = Get-CimInstance -ClassName Win32_LogicalDisk -Filter $q
+  if ($d) { return $d.FileSystem }
+  return $null
+}
 
 Write-Host "Source : $Source"
 Write-Host "Target : $Target"
@@ -64,6 +80,34 @@ if ($tDrive -and $tDrive.Free) {
   } else {
     Pass ("Target free {0:N1} GB, needed {1:N1} GB" -f ($tDrive.Free/1GB), ($srcSize/1GB))
   }
+}
+
+# 6) filesystem — junction 只能建在 NTFS 卷上
+$sQual = Split-Path -Qualifier $Source
+$srcFs = Get-FsType $sQual
+$tgtFs = Get-FsType $tQual
+Write-Host ""
+Write-Host ("Filesystem: source {0} = {1} ; target {2} = {3}" -f $sQual, $srcFs, $tQual, $tgtFs)
+
+if ($null -eq $srcFs) {
+  Warn "Cannot read source filesystem type; assuming NTFS. Verify with: fsutil fsinfo volumeinfo $sQual"
+} elseif ($srcFs -ne "NTFS") {
+  Fail "Source volume is $srcFs. A junction can only be created on NTFS - move the folder to NTFS first, or use a different method."
+}
+
+if ($null -ne $tgtFs -and $tgtFs -ne "NTFS") {
+  $detail = switch ($tgtFs) {
+    "FAT32"  { "FAT32 cannot hold a single file larger than 4 GB; any big cache or model will fail mid-copy." }
+    "exFAT"  { "exFAT has no ACLs, no file compression, no hardlinks. Permission-dependent apps may break, and hardlinked data expands into separate copies (size can double)." }
+    default  { "$tgtFs does not support NTFS permissions or compression." }
+  }
+  if ($AllowNonNTFS) {
+    Warn ("Target is {0}. {1}  (proceeding because -AllowNonNTFS was given)" -f $tgtFs, $detail)
+  } else {
+    Fail ("Target volume is {0}. {1}  Add -AllowNonNTFS only if you accept that." -f $tgtFs, $detail)
+  }
+} elseif ($tgtFs -eq "NTFS") {
+  Pass "Target volume is NTFS."
 }
 
 Write-Host ""

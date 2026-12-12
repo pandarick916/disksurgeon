@@ -129,6 +129,8 @@
     padding:11px 20px;border-radius:999px;font-size:13px;font-weight:600;
     opacity:0;pointer-events:none;transition:all .22s}
   #toast.on{opacity:1;transform:translate(-50%,0)}
+.agg-note{margin-top:4px;font-size:10.5px;line-height:1.5;color:#9AD8FF;
+  border-left:2px solid #22D3EE;padding-left:8px}
 </style>
 </head>
 <body>
@@ -201,7 +203,7 @@ const picked = new Set();
 (function stats(){
   const mb = DATA.min_mb || 100;
   document.getElementById('minNote').textContent =
-    '只列出 ' + mb + ' MB 以上的，更碎的单独清不划算。';
+    '单项列出 ' + mb + ' MB 以上的；更小的同类缓存按目录聚合成一条，勾选后指令里会逐个列路径。';
   const box = document.getElementById('stats');
   const tot = safe.reduce((s,i)=>s+i.size,0) + warn.reduce((s,i)=>s+i.size,0);
   const sure = safe.reduce((s,i)=>s+i.size,0);
@@ -250,6 +252,7 @@ function renderRow(it, idx, kind){
       <div class="head"><span class="nm">${esc(it.name)}</span><span class="sz">${fmt(it.size)}</span></div>
       <div class="pt" title="${esc(it.path)}">${esc(shortPath(it.path))}</div>
       <div class="worst"><b>最坏情况：</b>${esc(it.worst)}</div>
+      ${it.aggregated ? `<div class="agg-note">勾中只删指令里列出的 ${it.files} 个文件，<b>不动目录本身</b>。</div>` : ''}
       ${up}
     </div>
     <span class="tags">
@@ -335,17 +338,40 @@ document.getElementById('copyBtn').addEventListener('click', async ()=>{
   if (!ids.length) return;
   const bytes = ids.reduce((s,i)=>s+VIEW[i].size,0);
 
-  let msg = `我已经在清理清单里勾好了下面 ${ids.length} 项，合计约 ${fmt(bytes)}。请逐项清理：删一项、报一项，不要批量删；遇到文件被占用或权限不足就跳过并说明原因。\n\n`;
-  ids.forEach((i,k)=>{
-    const it = VIEW[i];
-    const mark = it.verdict === 'safe' ? '✓' : '⚠';
-    const adm = it.needsAdmin ? '［需管理员］' : '';
-    msg += `${k+1}. ${mark} ${it.path}　（${fmt(it.size)}，${it.kindLabel}）${adm}\n`;
+  const groups = [
+    {key:'safe', title:'一、放心删（进回收站，可反悔）'},
+    {key:'caution', title:'二、你决定（先看一眼再删）'},
+  ];
+  let msg = `我已经在清理清单里勾好了 ${ids.length} 项，合计约 ${fmt(bytes)}。\n`;
+  msg += `请按下面两组依次处理：组内可以连续处理，但**每处理一项记一项结果**；\n`;
+  msg += `遇到文件被占用就跳过并说明原因，不要强删。\n\n`;
+  let seq = 0, detail = 0;
+  groups.forEach(g=>{
+    const pick = ids.filter(i=>VIEW[i].verdict===g.key);
+    if(!pick.length) return;
+    const sub = pick.reduce((a,i)=>a+VIEW[i].size,0);
+    msg += `═══ ${g.title}：${pick.length} 项 / ${fmt(sub)} ═══\n`;
+    pick.forEach(i=>{
+      const it = VIEW[i];
+      seq += 1;
+      const adm = it.needsAdmin ? '［需管理员］' : '';
+      if (it.aggregated && it.agg_paths && it.agg_paths.length){
+        msg += `${seq}. ${it.name}　（${fmt(it.size)}，共 ${it.agg_paths.length} 个文件）${adm}\n`;
+        it.agg_paths.forEach(p=>{ detail += 1; msg += `     删：${p}\n`; });
+      } else {
+        msg += `${seq}. ${it.path}　（${fmt(it.size)}，${it.kindLabel}）${adm}\n`;
+        detail += 1;
+      }
+    });
+    msg += '\n';
   });
   const adminN = ids.filter(i=>VIEW[i].needsAdmin).length;
-  msg += `\n清完之后请告诉我：成功几项、跳过几项、失败几项，以及磁盘空间从多少变成了多少。`;
+  msg += `实际要删的路径共 ${detail} 条。\n`;
+  msg += `清完请告诉我：成功几项、跳过几项、失败几项。\n`;
+  msg += `空间请这样回测：删前列一次可用空间，删后再列一次，两个数都给我（名义删除量 ${fmt(bytes)}，实测变化另算）。\n`;
+  msg += `如果实测增加远小于 ${fmt(bytes)}，不要替我找原因——文件可能还被进程占着，告诉我"退出程序后再量"。`;
   if (adminN) msg += `\n其中 ${adminN} 项在 Program Files / ProgramData 下，需要管理员权限——请先确认我是不是用管理员身份开的，不然这些会全部失败。`;
-  msg += `\n删完记得清空回收站，不然空间不算真的还回来。`;
+  msg += `\n最后主动问我一句"要不要清空回收站"，我确认了才清——不清空，空间不算真的还回来。`;
 
   const ok = await copyText(msg);
   const btn = document.getElementById('copyBtn');

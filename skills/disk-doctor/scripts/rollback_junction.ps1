@@ -1,4 +1,4 @@
-# rollback_junction.ps1
+﻿# rollback_junction.ps1
 # Undo a junction move: remove the junction (link only) and move the data back.
 # FAIL-CLOSED: without -Force it refuses.
 # Usage:
@@ -30,6 +30,21 @@ if (-not $si) { Log "ABORT: source not found."; exit 2 }
 if ($si.LinkType -ne 'Junction') { Log "ABORT: source is not a junction."; exit 2 }
 if (-not (Test-Path -LiteralPath $Target -PathType Container)) { Log "ABORT: target data not found."; exit 2 }
 if (-not $Force) { Log "REFUSED: pass -Force to execute (fail-closed)."; exit 3 }
+
+# 2026-11-24 审计补：删链接之前，先确认它指向的确实是 $Target。
+# 不验证的话，如果把 $Target 传成另一个有数据的目录，robocopy 会把两份数据混到一起。
+$jt = (Get-Item -LiteralPath $Source -Force).Target
+if ($jt) {
+  $a = ($jt | Select-Object -First 1).TrimEnd('\')
+  $b = (Resolve-Path -LiteralPath $Target).Path.TrimEnd('\')
+  if ($a -ine $b) {
+    Log ("ABORT: junction points to [$a], not to [$b]. Refusing to roll back into the wrong place.")
+    exit 2
+  }
+} else {
+  Log "ABORT: cannot read the junction target. Refusing to proceed."
+  exit 2
+}
 
 # remove the junction only; [Directory]::Delete(false) does NOT recurse into the target
 try {
