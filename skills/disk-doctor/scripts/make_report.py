@@ -31,6 +31,10 @@ PLACEHOLDER = "/*__DATA__*/"
 
 def shoot(html_path, png_path, size="1600x1000", wait_ms=2000):
     """把地图截成一张 PNG —— 对话里、分享页里都能直接看见。"""
+    # B10：playwright 起不来时，后台 asyncio 会补打一整段
+    # 「Future exception was never retrieved」traceback 到 stderr —— 对用户是噪音。
+    import logging
+    logging.getLogger("asyncio").setLevel(logging.CRITICAL)
     from playwright.sync_api import sync_playwright
     w, h = [int(x) for x in size.lower().split("x")]
     with sync_playwright() as p:
@@ -88,6 +92,8 @@ def main():
             print("✓ 图片: %s" % png)
         except Exception as e:
             print("! 截图失败（HTML 不受影响）: %s: %s" % (type(e).__name__, e))
+            print("  HTML 已生成，直接用浏览器打开：%s" % out)
+            print("  想再出图：pip install playwright && playwright install chromium")
 
     # ── 顺手出清单：地图和清单是同一份 scan.json 的两个视图 ──
     cl = ""

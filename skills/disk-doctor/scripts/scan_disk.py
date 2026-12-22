@@ -125,6 +125,38 @@ SKIP_NAMES = {
 # macOS：这些路径是别的卷的挂载点，扫进去就是重复计数
 SKIP_ABS_PREFIX = () if IS_WIN else ("/System/Volumes", "/Volumes")
 
+# ── 清理清单需要的「缓存目录」聚合（2026-12-16 补）──────────────────
+# 清理清单依赖这棵树，但树只保留 ≥ --min-size 的节点：默认 50MB 时，<50MB 的缓存
+# 目录（Temp、各种 Cache…）整棵都不在树里 —— 实测一个装 145MB 缓存/日志的样本，
+# 默认流程的清单输出「放心删 0 项 / 0 MB」，页面却写着「更小的同类缓存按目录聚合」。
+# 这里扫描时顺手记下「名字就是缓存/临时/日志」的目录合计（最外层那个，不重复计），
+# 清单把它当一条 safe 项（整目录删）。页面数字和能勾的项就都对得上了。
+JUNK_DIR_EXACT = {"cache", "caches", "code cache", "gpucache", "cacheddata",
+                  "log", "logs", "logfiles", "crashlogs", "temp", "tmp",
+                  ".tmp", "temporary items", "upgrade", "upgrades", "updater",
+                  "crashpad", "crashdumps", "thumbcache", "thumbnails",
+                  "installer", "downloadcache", "pip-cache", "npm-cache",
+                  "yarn-cache", "uv-cache", "_httpdltemp", "tool-results"}
+APPDATA_CACHE_NAMES = {"windows", "explorer", "inetcache", "wer", "fontcache",
+                       "shell", "temporary internet files", "webcache",
+                       "d3dscache", "usoshared", "settingsync"}
+
+
+def is_junk_dir(name, path):
+    """和 make_checklist 的 classify 对缓存目录的口径一致（只认目录名/位置）。"""
+    n = (name or "").lower().strip()
+    if not n:
+        return False
+    if n in JUNK_DIR_EXACT:
+        return True
+    if n.endswith("cache") and n not in ("cache_",):
+        return True
+    if n.endswith((".log", ".elog", ".dmp", ".etl")):
+        return True
+    if n in APPDATA_CACHE_NAMES and "\\appdata\\" in (path or "").lower().replace("/", "\\"):
+        return True
+    return False
+
 
 def human(n):
     for unit in ("B", "KB", "MB", "GB", "TB"):
@@ -152,6 +184,11 @@ class Scanner:
         self.inodes = {}
         self.dedup_bytes = 0
         self.dedup_files = 0
+        self.junk_dirs = []                         # 缓存/日志目录聚合（含 <min-size 的）
+        # B2：长扫描每 2 秒报一次进度（文件数 / 当前目录 / 已耗时）；--quiet 不打印
+        self.quiet = False
+        self._t0 = time.time()
+        self._last_report = 0.0
 
     # ── 基础工具 ──────────────────────────────────────────
     def skip_dir(self, path, name):
@@ -193,7 +230,12 @@ class Scanner:
         return sz
 
     # ── 主扫描 ────────────────────────────────────────────
-    def scan(self, path, depth=0):
+    def scan(self, path, depth=0, in_junk=False):
+        now = time.time()
+        if not self.quiet and now - self._last_report >= 2.0:
+            self._last_report = now
+            print("  … 已扫 %d 个文件 / %.0f 秒 / 当前：%s"
+                  % (self.files, now - self._t0, path[-70:]), flush=True)
         node = {"name": os.path.basename(path.rstrip("\\/")) or path,
                 "path": path, "size": 0, "files": 0, "children": []}
         try:
@@ -220,10 +262,15 @@ class Scanner:
                     self.dirs += 1
                     if self.skip_dir(cp, e.name):
                         continue
+                    # 最外层缓存目录记一条（nested 不重复记）
+                    junk_here = (not in_junk) and is_junk_dir(e.name, cp)
                     if depth < self.max_depth:
-                        sub = self.scan(cp, depth + 1)
+                        sub = self.scan(cp, depth + 1, in_junk or junk_here)
                         node["size"] += sub["size"]
                         node["files"] += sub["files"]
+                        if junk_here and sub["size"] > 0:
+                            self.junk_dirs.append({"path": cp, "size": sub["size"],
+                                                   "files": sub["files"]})
                         if sub["size"] >= self.min_bytes:
                             kids.append(sub)
                         elif sub["size"] > 0:
@@ -232,6 +279,9 @@ class Scanner:
                         sz = self.dir_size_deep(cp)   # 超深度：只统计不展开
                         node["size"] += sz
                         node["_small"] = node.get("_small", 0) + sz
+                        if junk_here and sz > 0:
+                            self.junk_dirs.append({"path": cp, "size": sz,
+                                                   "files": 0})
                 elif e.is_file(follow_symlinks=False):
                     self.files += 1
                     st = self.stat_file(e, cp)
@@ -299,15 +349,64 @@ def main():
     ap.add_argument("--fast", action="store_true",
                     help="跳过硬链接去重（更快，但 WinSxS 这类目录会虚高）")
     ap.add_argument("--quiet", action="store_true")
+    ap.add_argument("--fresh", action="store_true",
+                    help="忽略 24 小时内的旧扫描结果，强制重扫")
     args = ap.parse_args()
 
+    # B5：没给 --path 就默认扫整个盘（C:\ 可能要很久）→ 先提醒，并建议先扫小范围
+    if not args.quiet and os.path.normpath(os.path.normpath(args.path)) == os.path.normpath(DEFAULT_ROOT):
+        print("提示：没给 --path → 默认扫整个 %s。文件多时可能要几分钟到几十分钟。" % DEFAULT_ROOT)
+        print("      第一次用建议先扫小范围：--path \"%s\"（你的用户目录）或某个文件夹。"
+              % os.path.expanduser("~"))
+
     root = os.path.normpath(os.path.expanduser(args.path))
-    if not os.path.isdir(to_fs_path(root)):
-        print("✗ 路径不存在: %s" % root)
+    # B3：盘符不存在 / 路径不存在 / 不是目录 / 没权限 → 说人话 + 下一步
+    if IS_WIN and len(root) >= 2 and root[1] == ":" and not os.path.exists(root[:2] + "\\"):
+        print("✗ 盘符不存在：这台电脑上没有 %s 盘" % root[:2])
+        print("  下一步：用 --path 换成存在的目录；盘符可以在「此电脑」里看到。")
         sys.exit(2)
+    if not os.path.exists(to_fs_path(root)):
+        print("✗ 路径不存在: %s" % root)
+        print("  下一步：检查有没有打错字；用 --path 指一个存在的盘或目录，例如 --path .")
+        sys.exit(2)
+    if not os.path.isdir(to_fs_path(root)):
+        print("✗ 这不是文件夹: %s" % root)
+        print("  下一步：--path 要写目录（不是某一个文件）。")
+        sys.exit(2)
+    try:
+        it = os.scandir(to_fs_path(root))
+        it.close()
+    except PermissionError:
+        print("✗ 没权限读这个目录: %s" % root)
+        print("  下一步：换一个你有权限的目录；或以管理员身份重新打开终端再跑。")
+        sys.exit(2)
+    except OSError as e:
+        print("✗ 打不开这个目录: %s（%s）" % (root, e.__class__.__name__))
+        print("  下一步：确认路径存在且有权限；换一个目录试试。")
+        sys.exit(2)
+
+    # B9：同一路径 24 小时内已有扫描结果 → 直接复用（省一次长扫描）。--fresh 强制重扫。
+    if not args.fresh and os.path.isfile(to_fs_path(args.out)):
+        try:
+            with open(to_fs_path(args.out), encoding="utf-8") as _f:
+                _prev = json.load(_f)
+            _at = time.mktime(time.strptime(_prev.get("scanned_at", ""), "%Y-%m-%d %H:%M:%S"))
+            _age = time.time() - _at
+            if (_prev.get("root") == root and 0 <= _age < 24 * 3600
+                    and _prev.get("min_size_mb") == args.min_size
+                    and _prev.get("depth") == args.depth
+                    and bool(_prev.get("fast")) == bool(args.fast)
+                    and _prev.get("platform") == ("windows" if IS_WIN else "macos")):
+                if not args.quiet:
+                    print("✓ 复用 %.0f 分钟前（%s）的扫描结果：%s　想重扫加 --fresh"
+                          % (_age / 60.0, _prev.get("scanned_at", "?"), args.out))
+                return 0
+        except Exception:
+            pass
 
     min_b = int(args.min_size * 1024 * 1024)
     sc = Scanner(min_bytes=min_b, max_depth=args.depth, dedup=not args.fast)
+    sc.quiet = args.quiet
 
     t0 = time.time()
     if not args.quiet:
@@ -348,6 +447,9 @@ def main():
         "dedup_bytes": sc.dedup_bytes,
         "dedup_files": sc.dedup_files,
         "min_size_mb": args.min_size,
+        "depth": args.depth,
+        "fast": bool(args.fast),
+        "junk_dirs": sc.junk_dirs,
         "disk": disk,
         "errors": sc.errors,
         "tree": tree,

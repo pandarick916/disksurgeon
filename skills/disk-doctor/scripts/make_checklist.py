@@ -448,6 +448,9 @@ def verify_migold(items):
 
 def shoot(html_path, png_path, size="1300x1500", wait_ms=1800, full=False):
     """把清单截成 PNG —— 对话里、分享页里都能直接看见。"""
+    # B10：同 make_report —— 别让 playwright 失败后的 asyncio traceback 刷屏
+    import logging
+    logging.getLogger("asyncio").setLevel(logging.CRITICAL)
     from playwright.sync_api import sync_playwright
     w, h = [int(x) for x in size.lower().split("x")]
     with sync_playwright() as p:
@@ -483,6 +486,38 @@ def build(scan_json, out="", min_mb=100.0):
             continue
         seen.add(it["path"])
         uniq.append(it)
+
+    # 扫描器顺手记下的缓存目录（含 < --min-size 的小缓存目录，树里根本不存在）：
+    # 2026-12-16 实测：默认 --min-size 50 时，一个装 145MB 缓存/日志的样本清单输出
+    # 「放心删 0 项 / 0 MB」。这里把它们补进来（已是某项的祖先/子项的跳过，不重复计）。
+    def _covered(p):
+        pl = p.lower().rstrip("\\")
+        for it in uniq:
+            q = it["path"].lower().rstrip("\\")
+            if pl == q or pl.startswith(q + "\\") or q.startswith(pl + "\\"):
+                return True
+        return False
+
+    for jd in scan.get("junk_dirs") or []:
+        p = jd.get("path", "")
+        size = jd.get("size", 0) or 0
+        if not p or size <= 0 or _covered(p):
+            continue
+        hit = classify(os.path.basename(p), p)
+        if not hit or hit[0] != "safe":
+            continue
+        verdict, kind, hint = hit
+        uniq.append({
+            "path": p, "name": os.path.basename(p), "size": size,
+            "files": jd.get("files", 0),
+            "verdict": verdict, "kind": kind or "other",
+            "kindLabel": KIND_LABEL.get(kind, "文件"),
+            "worst": WORST.get(kind, "删了以后可能需要重新下载或重新生成，具体看那个软件的说明。"),
+            "hint": hint or "", "lockedParent": "",
+            "needsAdmin": needs_admin(p),
+            "cacheDir": True,
+        })
+
     uniq.sort(key=lambda x: -x["size"])
     verify_migold(uniq)
 
@@ -493,6 +528,7 @@ def build(scan_json, out="", min_mb=100.0):
         "dedup_bytes": scan.get("dedup_bytes", 0),
         "min_mb": round(MIN_BYTES / 1024 / 1024, 1),
         "small_min_mb": round(SMALL_MIN_BYTES / 1024 / 1024, 1),
+        "scan_min_mb": scan.get("min_size_mb"),
         "items": uniq,
     }
 
@@ -562,6 +598,8 @@ def main():
             print("  图片: %s" % png)
         except Exception as e:
             print("  ⚠ 截图失败（HTML 已生成，可直接打开）: %s" % e)
+            print("  HTML 已生成，直接用浏览器打开：%s" % out)
+            print("  想再出图：pip install playwright && playwright install chromium")
     if args.open:
         try:
             os.startfile(out)
