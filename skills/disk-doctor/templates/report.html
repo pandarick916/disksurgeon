@@ -558,7 +558,8 @@ function riskOf(r){
   const p = (r.path || '').replace(/\//g, '\\').toLowerCase().replace(/\\+$/, '');
   const seg = p.split('\\');
   const FORBID = ['windows','program files','program files (x86)','programdata',
-                  'system volume information','$recycle.bin','recovery','winre.wim'];
+                  'system volume information','$recycle.bin','recovery','winre.wim',
+                  'pagefile.sys','hiberfil.sys','swapfile.sys'];
   // 同名 ≠ 同物：AppData\Local\Microsoft\Windows 是 792MB 应用缓存，不是 C:\Windows。
   // 清单那边 classify() 就按位置判（safe / 应用缓存）；这里原来按名字一刀切，
   // 把这份缓存锁成「系统目录 · 不能清理」，两页自相矛盾（2026-12-16 实测）。

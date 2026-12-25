@@ -121,6 +121,7 @@ SKIP_NAMES = {
     ".Spotlight-V100", ".fseventsd", ".DocumentRevisions-V100",
     ".TemporaryItems", ".Trashes",
 }
+SKIP_NAMES_LOWER = {n.lower() for n in SKIP_NAMES}
 
 # macOS：这些路径是别的卷的挂载点，扫进去就是重复计数
 SKIP_ABS_PREFIX = () if IS_WIN else ("/System/Volumes", "/Volumes")
@@ -180,6 +181,8 @@ class Scanner:
         self.too_long_paths = []                    # 同上，最多记 20 条
         self.long_ok = 0                            # 长路径：成功进去了（证明没漏算）
         self.errors = []
+        self.system_skipped_files = 0               # pagefile.sys 等系统保留文件：跳过不入树
+        self.system_skipped_bytes = 0
         # (st_dev, st_ino) -> 首次出现的路径
         self.inodes = {}
         self.dedup_bytes = 0
@@ -192,12 +195,20 @@ class Scanner:
 
     # ── 基础工具 ──────────────────────────────────────────
     def skip_dir(self, path, name):
-        if name in SKIP_NAMES:
+        if name.lower() in SKIP_NAMES_LOWER:
             return True
         for pre in SKIP_ABS_PREFIX:
             if path == pre or path.startswith(pre + os.sep):
                 return True
         return False
+
+    def count_system_skipped(self, entry):
+        """系统保留文件（pagefile/hiberfil/swapfile）只记「跳过」，不放清单。"""
+        self.system_skipped_files += 1
+        try:
+            self.system_skipped_bytes += entry.stat(follow_symlinks=False).st_size
+        except OSError:
+            pass
 
     def note_error(self, path, exc):
         """记账。路径太长 ≠ 没权限，混在一起就是在给用户放假线索。"""
@@ -283,6 +294,11 @@ class Scanner:
                             self.junk_dirs.append({"path": cp, "size": sz,
                                                    "files": 0})
                 elif e.is_file(follow_symlinks=False):
+                    # SKIP_NAMES 以前只在目录分支判 → pagefile.sys 等被当普通文件
+                    # 画进地图、还给了「复制清理指令」按钮（2026-12-25 走查复现）。
+                    if e.name.lower() in SKIP_NAMES_LOWER:
+                        self.count_system_skipped(e)
+                        continue
                     self.files += 1
                     st = self.stat_file(e, cp)
                     sz = self.account(st, cp)
@@ -329,6 +345,9 @@ class Scanner:
                                 if not self.skip_dir(cp, e.name):
                                     stack.append(cp)
                             elif e.is_file(follow_symlinks=False):
+                                if e.name.lower() in SKIP_NAMES_LOWER:
+                                    self.count_system_skipped(e)
+                                    continue
                                 self.files += 1
                                 total += self.account(self.stat_file(e, cp), cp)
                         except (PermissionError, OSError) as ex:
@@ -444,6 +463,8 @@ def main():
         "too_long": sc.too_long,
         "too_long_paths": sc.too_long_paths,
         "long_paths_ok": sc.long_ok,
+        "system_skipped_files": sc.system_skipped_files,
+        "system_skipped_bytes": sc.system_skipped_bytes,
         "dedup_bytes": sc.dedup_bytes,
         "dedup_files": sc.dedup_files,
         "min_size_mb": args.min_size,
@@ -476,6 +497,9 @@ def main():
                   % sc.links)
             for p in sc.link_paths[:3]:
                 print("     · %s" % p)
+        if sc.system_skipped_files:
+            print("  已跳过 %d 个系统保留文件（pagefile.sys / hiberfil.sys / swapfile.sys，共 %s）："
+                  "系统正在用，不放进清单" % (sc.system_skipped_files, human(sc.system_skipped_bytes)))
         if disk and abs(disk["delta"]) > 512 << 20:
             print("  ⚠ 对账：系统已用 %s，本次统计 %s，差 %s"
                   % (human(disk["used"]), human(tree["size"]), human(abs(disk["delta"]))))
@@ -486,6 +510,9 @@ def main():
                 why.append("%d 处目录没权限没进去" % sc.skipped)
             if sc.too_long:
                 why.append("%d 处路径太长没进去" % sc.too_long)
+            if sc.system_skipped_files:
+                why.append("%d 个系统保留文件（pagefile.sys 等）按约定跳过，共 %s"
+                           % (sc.system_skipped_files, human(sc.system_skipped_bytes)))
             if disk["delta"] > 0:
                 why.append("压缩/稀疏文件按声明大小算、OneDrive 占位符没真占盘")
             if why:

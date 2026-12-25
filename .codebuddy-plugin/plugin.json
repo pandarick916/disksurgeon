@@ -1,6 +1,6 @@
 {
   "name": "disk-doctor",
-  "version": "1.5.13",
+  "version": "1.5.14",
   "description": "C drive full? Run a read-only C drive cleanup scan: a visual disk space analyzer shows what is eating space, helps find large files and folders, and lets you tick safe items in the cleanup checklist or move big folders to another drive with directory junctions so programs keep working.",
   "author": {
     "name": "pandarick916",

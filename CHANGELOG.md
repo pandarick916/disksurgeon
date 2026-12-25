@@ -14,3 +14,4 @@
 | 2026-12-16 | 1.5.11 | 要你判断档不给全选（逐条自己勾）；apply_selection 默认跳过 normal/caution 要 --include-normal 才删；勾选里含要你判断时复制指令会提醒并写 .bak 个数 | check.py 全绿 |
 | 2026-12-16 | 1.5.12 | 页面顶部+复制toast+复制指令都提示：用 Chrome/Edge 系统浏览器打开 HTML 再勾选/复制（WorkBuddy 内置预览可能不落盘下载） | check.py 全绿 |
 | 2026-12-22 | 1.5.13 | 修复 24 小时内重扫时改了 --depth/--fast 仍误用旧结果的问题；同步优化站内搜索展示文案 | check.py 全绿 |
+| 2026-12-25 | 1.5.14 | 扫描不再把 pagefile.sys / hiberfil.sys / swapfile.sys 当普通文件给『复制清理指令』按钮，改为跳过并写清跳过数量和大小 | check.py 全绿 |
